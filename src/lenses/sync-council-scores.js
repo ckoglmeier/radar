@@ -23,7 +23,7 @@ export function parseCouncil(content) {
   const calMatch = content.match(/\|\s*\*{0,2}Calibrator\*{0,2}\s*\|\s*\*{0,2}(\d+(?:\.\d+)?)\s*\/\s*50\*{0,2}/i);
   if (calMatch) council_calibrator = parseFloat(calMatch[1]);
 
-  const cfoTable = content.match(/\|\s*\*{0,2}CFO\*{0,2}\s*\|\s*[—\-]+\s*\|\s*\*{0,2}(Deploy|Defer|Pass)\*{0,2}/i);
+  const cfoTable = content.match(/\|\s*\*{0,2}CFO\*{0,2}\s*\|\s*[—\-]+\s*\|\s*\*{0,2}(Ready for investment review|Assessment incomplete|Investigate|Deploy|Defer|Pass)\*{0,2}/i);
   if (cfoTable) {
     council_cfo_verdict = cfoTable[1];
   } else {

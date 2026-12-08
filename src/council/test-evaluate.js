@@ -36,7 +36,7 @@ function ok(v, msg = 'expected truthy') { if (!v) throw new Error(msg); }
 function eq(a, b, msg = '') { if (a !== b) throw new Error(`${msg ? msg + ': ' : ''}expected ${JSON.stringify(b)}, got ${JSON.stringify(a)}`); }
 async function throwsAsync(fn, m = '') {
   let threw = false;
-  try { await fn(); } catch (e) { threw = true; if (m && !e.message.includes(m)) throw new Error(`threw but lacked ${JSON.stringify(m)}: ${e.message}`); }
+  try { await fn(); } catch (e) { threw = true; if (m && !e.message.includes(m)) throw new Error(`threw but lacked ${JSON.stringify(m)}: ${e.message}`); return e; }
   if (!threw) throw new Error('expected throw');
 }
 
@@ -121,7 +121,7 @@ function researchAdaptation() {
   };
 }
 
-function fakeProvider({ delay = 0, malformedOnceStage = null, inconsistentOnceStage = null } = {}) {
+function fakeProvider({ delay = 0, malformedOnceStage = null, inconsistentOnceStage = null, integrity = false, groundingIssues = [], unscorable = [], unavailableDebate = false, unavailableCalibration = false } = {}) {
   const calls = [];
   const malformedStages = new Set();
   return {
@@ -193,12 +193,43 @@ function fakeProvider({ delay = 0, malformedOnceStage = null, inconsistentOnceSt
             downside_likert: 2,
             priority: 'critical',
           }],
-          email: 'Email draft',
+          email: 'I am passing on this investment.',
           linkedin: 'LinkedIn draft',
         },
         cfo: { verdict: 'Defer', reason: 'Need more proof' },
       };
       let structuredOutput = outputs[stage];
+      if (unavailableDebate && ['bull', 'bear'].includes(stage)) structuredOutput.dimension_scores.at(-1).likert = null;
+      if (unavailableCalibration && stage === 'calibrator') structuredOutput.dimension_scores.at(-1).quality_likert = null;
+      if (stage === 'grounding_review') {
+        const targets = JSON.parse(req.context).review_targets;
+        structuredOutput = { issues: groundingIssues.map(({target_path,target_text,...issue})=>({
+          ...issue, target_id: targets.find(t=>t.path===target_path)?.id || 'invalid-target',
+        })) };
+      }
+      if (integrity && stage === 'calibrator') {
+        delete structuredOutput.email;
+        delete structuredOutput.linkedin;
+        structuredOutput.integrity = {
+          unscorable_dimensions: unscorable,
+          source_context: { channel: 'warm_intro', name: 'Synthetic source', claim_ids: ['c1'] },
+          underwriting: { entity: JSON.parse(req.context.split('DECISION CONTRACT\n').at(-1).split('\n')[0]).underwriting_subject.entity,
+            unit: 'offered_company_interest', next_proof: 'Validate cohort economics', existing_business_role: 'Current retention is evidence, not proof of future margins', claim_ids: ['c1'] },
+          claims: [{ id: 'c1', text: 'Company supplied a retention claim.', kind: 'supplied', monetary: [],
+            scope: { subject: 'Company', metric: 'retention', period: null, unit: null },
+            passage_ids: [JSON.parse(req.context.split('HOST SOURCE REGISTRY\n').at(-1))
+              .find(source=>source.id==='document:1:1').passages[0].id] }],
+          rationales: DIMENSIONS.filter(name => name !== 'Portfolio construction fit').map(name => ({
+            name, claim_ids: ['c1'], mechanism: `Independent ${name} mechanism`,
+          })),
+          investment_case: { reason: 'Supplied retention warrants a cohort check.', claim_ids: ['c1'] },
+          rejection: { reason: '', claim_ids: [], binding: false },
+          questions: [{ question: 'Can we inspect cohorts?', evidence_needed: 'Cohort table',
+            if_positive: 'Continue review', if_negative: 'Pass on recurring economics', positive_action: 'advance_diligence', negative_action: 'pass' }],
+          readiness: { evidence: false, terms: false },
+        };
+        structuredOutput.evidence_assessments = structuredOutput.evidence_assessments.map(({ score_effect, stage_cap_id, ...row }) => row);
+      }
       if (!structuredOutput) throw new Error(`unexpected stage ${stage}`);
       if (stage === malformedOnceStage && !malformedStages.has(stage)) {
         malformedStages.add(stage);
@@ -306,7 +337,7 @@ test('councilEvaluate: aborts a stage that exceeds the runtime budget', async ()
     const hanging = {
       runSession: () => new Promise(() => {}),
     };
-    await throwsAsync(
+    const failure = await throwsAsync(
       () => councilEvaluate(
         { company: 'Timeout Fixture' },
         {
@@ -319,6 +350,8 @@ test('councilEvaluate: aborts a stage that exceeds the runtime budget', async ()
       ),
       'Council research stage exceeded',
     );
+    eq(failure.currentRunUsage.totalCostUsd, null, 'timeout exposure is unknown, not zero');
+    eq(failure.currentRunUsage.stages[0].stage, 'research');
   }));
 
 test('councilEvaluate: executes five explicit stages against one seeded evidence packet', async () =>
@@ -480,6 +513,16 @@ test('councilEvaluate: dry run assembles without a provider or a model call', as
   eq(out.modelPolicy.calibrator, 'claude-opus-4-6');
   ok(out.calibrationMaturity, 'reports calibration maturity');
   ok(out.provenance.runKey, 'reports the idempotency fingerprint');
+});
+
+test('integrity: dry run previews capture, review and deterministic CFO without paid calls', async () => {
+  const out = await councilEvaluate({ company: 'Preview Co' }, { dryRun: true, integrityMode: true, env: {} });
+  eq(out.requests.research.captureEvidence, true);
+  eq(out.requests.cfo.deterministic, true);
+  eq(out.requests.cfo.actionPolicyVersion, 2);
+  eq(out.requests.cfo.model, null);
+  ok(out.requests.grounding_review.outputFormat.schema, 'review schema is previewed');
+  ok(out.requests.calibrator.context.includes('Preview Co'), 'source registry is included');
 });
 
 test('councilEvaluate: full source documents reach Research once and downstream stages receive only their manifest', async () => {
@@ -735,6 +778,127 @@ test('councilEvaluate: explicit execution id permits a controlled fresh run', as
   );
   ok(first.provenance.inputHash === second.provenance.inputHash, 'same deal input');
   ok(first.provenance.runKey !== second.provenance.runKey, 'fresh executions have distinct run keys');
+});
+
+test('integrity: actual Council preserves action, reviews grounding and renders one recommendation', async () => {
+  await withTempDir(async dealLogDir => {
+    const provider = fakeProvider({ integrity: true });
+    const result = await councilEvaluate({ company: 'Integrity Co', source_documents: [{ document_id: 1, text: 'Retention is 80%.' }] }, {
+      provider, dealLogDir, integrityMode: true, reuse: false, env: {},
+    });
+    eq(result.provenance.nextAction.code, 'investigate');
+    eq(result.provenance.transactionAssessment.recommendation, 'Investigate');
+    eq(result.provenance.integrityReceipt.semantic_review_required, false);
+    for (const stage of ['calibrator', 'grounding_review']) {
+      const call = provider.calls.find(call => call.prompt.startsWith(`STAGE: ${stage}`));
+      ok(call.context.includes('config:theses'), `${stage} must receive authoritative thesis criteria`);
+      ok(call.context.includes('config:gp_tiers'), `${stage} must receive authoritative GP relationships`);
+    }
+    ok(!provider.calls.some(call => /^STAGE: cfo/m.test(call.prompt)), 'CFO cannot author a second verdict');
+    const markdown = readFileSync(join(dealLogDir, result.writtenFiles[0]), 'utf8');
+    ok(markdown.includes('## Next action: Investigate'), 'missing next action');
+    ok(markdown.includes('## Score band:'), 'missing descriptive score band');
+    ok(markdown.includes('| CFO | — | Investigate'), 'CFO must display canonical action');
+    ok(markdown.includes('Before I decide'), 'outreach must follow canonical Investigate');
+    ok(!markdown.includes('I am passing'), 'old model response must not survive action resolution');
+    const reviewContext = JSON.parse(provider.calls.find(call => call.prompt.startsWith('STAGE: grounding_review')).context);
+    eq(reviewContext.decision_contract.rubric.total_points, 50);
+    ok(reviewContext.debate.bull && reviewContext.debate.bear, 'reviewer receives debate context');
+    eq(result.provenance.transactionAssessment.integrity_receipt.interpretation_version, 7);
+    const calibrationSchema = provider.calls.find(call=>call.prompt.startsWith('STAGE: calibrator')).outputFormat.schema;
+    ok(calibrationSchema.properties.integrity.properties.claims.items.properties.passage_ids.items.enum.length > 0);
+    const reviewSchema = provider.calls.find(call=>call.prompt.startsWith('STAGE: grounding_review')).outputFormat.schema;
+    ok(reviewSchema.properties.issues.items.anyOf[0].properties.target_id.enum.length > 0);
+    eq(reviewContext.assessment.transaction_assessment.model_action_proposal, undefined);
+    ok(result.provenance.transactionAssessment.model_action_proposal, 'audit provenance is retained');
+  });
+});
+
+test('integrity: semantic grounding failure cannot publish an artifact or be retried into approval', async () => {
+  await withTempDir(async dealLogDir => {
+    const provider = fakeProvider({ integrity: true, groundingIssues: [{ severity: 'blocking', category: 'dimension_boundary',
+      target_path: '/integrity/rationales/0/mechanism', target_text: 'Independent', evidence_refs: ['contract:interpretation'],
+      discrepancy: 'Retention does not establish thesis fit.', consequence: 'Domain rating lacks its own causal mechanism.' }] });
+    let rejected;
+    try {
+      await councilEvaluate({ company: 'Integrity Co', source_documents: [{ document_id: 1, text: 'Retention is 80%.' }] }, {
+        provider, dealLogDir, integrityMode: true, reuse: false, env: {},
+      });
+    } catch (error) { rejected = error; }
+    ok(rejected?.message.includes('Assessment incomplete'), 'must reject unsupported grounding');
+    eq(rejected.code, 'ASSESSMENT_INCOMPLETE');
+    eq(rejected.assessment_state.score, null);
+    eq(rejected.assessment_state.incomplete_reason, 'review_blocked');
+    ok(!rejected.message.includes('invalid grounding review'), 'must block a valid material finding, not malformed review');
+    ok(rejected.currentRunUsage.stages.some(stage => stage.stage === 'grounding_review'), 'failed review usage must be retained');
+    eq(rejected.currentRunUsage.inputTokens, provider.calls.length * 100, 'all dispatched returned usage is counted');
+    eq(provider.calls.filter(call => /^STAGE: grounding_review/m.test(call.prompt)).length, 1);
+    eq(readdirSync(dealLogDir).filter(name => name.endsWith('.md')).length, 0);
+  });
+});
+
+test('integrity: unavailable debate can be resolved by calibration without fabricating debate totals', async () => {
+  await withTempDir(async dealLogDir => {
+    const provider = fakeProvider({ integrity: true, unavailableDebate: true });
+    const result = await councilEvaluate({ company: 'Integrity Co', source_documents: [{ document_id: 1, text: 'Retention is 80%.' }] }, {
+      provider, dealLogDir, integrityMode: true, reuse: false, env: {},
+    });
+    const markdown = readFileSync(join(dealLogDir, result.writtenFiles[0]), 'utf8');
+    ok(markdown.includes('| Bull | Unavailable |'));
+    ok(markdown.includes('| Bear | Unavailable |'));
+    eq(provider.calls.filter(call => /^STAGE: bull/m.test(call.prompt)).length, 1);
+    eq(result.provenance.nextAction.code, 'investigate');
+  });
+});
+
+test('integrity: null calibration cannot publish even without an explicit unscorable list', async () => {
+  await withTempDir(async dealLogDir => {
+    const provider = fakeProvider({ integrity: true, unavailableDebate: true, unavailableCalibration: true });
+    const error = await throwsAsync(() => councilEvaluate({ company: 'Unknown Source Co',
+      source_documents: [{ document_id: 1, text: 'Retention is 80%.' }] }, {
+      provider, dealLogDir, integrityMode: true, reuse: false, env: {},
+    }), 'Assessment incomplete');
+    eq(error.assessment_state.score, null);
+    eq(provider.calls.filter(call => /^STAGE: calibrator/m.test(call.prompt)).length, 1);
+    eq(provider.calls.filter(call => /^STAGE: grounding_review/m.test(call.prompt)).length, 0);
+    eq(readdirSync(dealLogDir).filter(name => name.endsWith('.md')).length, 0);
+  });
+});
+
+test('integrity: missing evidence preserves a safe next step without repair or publication', async () => {
+  await withTempDir(async dealLogDir => {
+    const provider = fakeProvider({ integrity: true, unscorable: ['Source quality'] });
+    const error = await throwsAsync(() => councilEvaluate({ company: 'Unknown Source Co',
+      source_documents: [{ document_id: 1, text: 'Retention is 80%.' }] }, {
+      provider, dealLogDir, integrityMode: true, reuse: false, env: {},
+    }), 'Assessment incomplete');
+    eq(error.assessment_state.publication_status, 'blocked');
+    eq(error.assessment_state.score, null);
+    eq(error.assessment_state.next_action.code, 'incomplete');
+    ok(error.assessment_state.analytical_next_step.includes('Source quality'));
+    eq(provider.calls.filter(call => /^STAGE: calibrator/m.test(call.prompt)).length, 1);
+    eq(provider.calls.filter(call => /^STAGE: grounding_review/m.test(call.prompt)).length, 0);
+    eq(readdirSync(dealLogDir).filter(name => name.endsWith('.md')).length, 0);
+  });
+});
+
+test('artifact denominators come from the frozen rubric rather than equal section assumptions', async () => {
+  const lens = structuredClone(TEMPLATE_LENS);
+  for (const [index, section] of lens.rubric.sections.entries()) {
+    const points = index === 0 ? 20 : 30;
+    for (const dimension of section.dimensions) {
+      dimension.max_points = points / section.dimensions.length;
+    }
+  }
+  await withLens(lens, () => withTempDir(async dealLogDir => {
+    const result = await councilEvaluate({ company: 'Unequal sections' }, {
+      provider: fakeProvider(), dealLogDir, reuse: false, env: {},
+    });
+    const markdown = readFileSync(join(dealLogDir, result.writtenFiles[0]), 'utf8');
+    ok(/Thesis Fit subtotal: [\d.]+\/20/.test(markdown), 'thesis denominator must be 20');
+    ok(/Viability subtotal: [\d.]+\/30/.test(markdown), 'viability denominator must be 30');
+    ok(!/subtotal: [\d.]+\/25/.test(markdown), 'no hardcoded equal-section denominators');
+  }));
 });
 
 await withLens(TEMPLATE_LENS, async () => {
