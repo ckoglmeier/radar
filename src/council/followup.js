@@ -297,6 +297,9 @@ export async function councilFollowupEvaluate({
   company,
 }, opts = {}) {
   if (!baseEvaluation?.id) throw new Error('Founder follow-up requires a base evaluation');
+  if (jsonValue(baseEvaluation.council_transaction_assessment, null)?.action_policy_version === 1) {
+    throw new Error('Assessment incomplete: use Update assessment for this versioned review. The legacy follow-up path cannot preserve evidence-grounded actions. Your saved answers and previous assessment are unchanged.');
+  }
   if (!Array.isArray(answers) || answers.length === 0) {
     throw new Error('Founder follow-up requires at least one answered question');
   }

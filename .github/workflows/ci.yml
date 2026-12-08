@@ -24,3 +24,6 @@ jobs:
 
       - name: Run tests (PGlite — no secrets required)
         run: npm run test:local
+
+      - name: Verify Council integrity and existing contracts
+        run: npm run test:council-integrity && npm run test:council-contracts

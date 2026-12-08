@@ -183,6 +183,7 @@ export function parseDealLogContent(content, filename, opts = {}) {
   // "## Verdict: Worth Exploring (high end...)"
   let verdict = null;
   const verdictPatterns = [
+    /#+\s*Score band:\s*\*{0,2}([^*\n]+?)\*{0,2}\s*$/m,
     /#+\s*Verdict:\s*\*{0,2}([^*\n]+?)\*{0,2}\s*$/m,
     /Verdict:\s*\*{0,2}([^*\n]+?)\*{0,2}\s*$/m,
   ];
